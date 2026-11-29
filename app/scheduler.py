@@ -22,7 +22,9 @@
    ``feasible_sequence`` 通过带记忆化的 DFS 判定。
 2. 每个模拟时刻先把到点端口 STARTING -> STEADY，再按端口 id 顺序逐个
    考察 OFF 端口：当前峰值不超预算、且加开后剩余 OFF 端口仍可串行排开，
-   则立即上电；否则跳过。
+   则立即上电；否则跳过。启动时长为 0 的端口同样先按峰值核对“上电前”
+   的瞬时占用，上电后当刻即转 STEADY；同一时刻腾出的余量会立即用于
+   继续考察其余 OFF 端口（下一轮扫描时该端口已按稳态计费）。
 3. 本时刻无端口可加开但仍有 STARTING 端口时，时钟跳到最近的启动结束
    时刻；若连 STARTING 端口都没有而 OFF 端口仍在，则无完整方案，
    返回结构化原因，待恢复端口保持断电。
@@ -245,17 +247,26 @@ def build_greedy_plan(scn: Scenario) -> PlanResult:
         return seq_cache[key]
 
     def settle(now: float) -> None:
+        """把 now 时刻已到点的启动端口转入稳态。
+
+        启动时长为 0 的端口在上电当刻即满足 finish_at == power_on_at，
+        因此会在上电后的下一轮扫描前（或同一时刻的 settle 中）转为 STEADY。
+        """
         for p in sim.ports.values():
             if p.status == "STARTING" and p.finish_at is not None and now >= p.finish_at - EPS:
                 p.status = "STEADY"
 
     now = round6(sim.now)
     while True:
+        # 先把到点端口转稳态：零时长端口在上电当刻完成启动，其峰值占用
+        # 只用于“上电前”的预算核对，上电后同一时刻即按稳态计费。
         settle(now)
         off_ports = [sim.ports[pid] for pid in sorted(
             p.id for p in sim.ports.values() if p.status == "OFF")]
         if not off_ports:
-            entries.sort(key=lambda e: (e.power_on_at, e.port_id))
+            # 仅按时间稳定排序：同一时刻的先后保持实际加开次序，
+            # 服务层按同样顺序执行，保证计划与实际一致。
+            entries.sort(key=lambda e: e.power_on_at)
             return PlanResult(feasible=True, entries=entries)
 
         # 乐观下界基线：在途 STARTING 端口按其“即将进入的稳态”计，
@@ -267,17 +278,21 @@ def build_greedy_plan(scn: Scenario) -> PlanResult:
             p.steady_power for p in sim.ports.values()
             if p.status in ("ONLINE", "STEADY", "STARTING")
         ))
-        base = round6(sum(p.draw_at(now) for p in sim.ports.values()))
         powered_any = False
         for cand in off_ports:  # 按 id 顺序：同刻候选的确定性选择
-            # 条件一：当前加开本身安全（当前实际占用 + 候选峰值 <= 预算）
+            # 条件一：当前加开本身安全（上电前实际占用 + 候选峰值 <= 预算）。
+            # 每轮都按此刻的实际状态重算：同一时刻先上电的端口若启动时长
+            # 为 0，已在当刻转稳态，腾出的余量可让后续候选安全上电。
+            base = round6(sum(p.draw_at(now) for p in sim.ports.values()))
             if round6(base + cand.peak_power) > sim.budget + EPS:
                 continue
             # 条件二：加开后，余下 OFF 端口还能全部恢复。
             # 下界基线 = 所有已上电/在途端口（含 cand）未来的稳态占用。
             # 剩余端口可等全部启动窗口结束后再按串行次序上电，故 cand
             # 在该判定中按稳态而非峰值计。
-            rest = [p for p in off_ports if p.id != cand.id]
+            # rest 只取此刻仍为 OFF 的端口：同刻更早加开的候选已计入
+            # check_base（其稳态占用），不能再重复参与排序判定。
+            rest = [p for p in off_ports if p.id != cand.id and p.status == "OFF"]
             check_base = round6(settled_base + cand.steady_power)
             if not can_recover(check_base, rest):
                 continue
@@ -292,8 +307,10 @@ def build_greedy_plan(scn: Scenario) -> PlanResult:
                 steady_power=cand.steady_power,
                 finish_at=cand.finish_at,
             ))
-            base = round6(base + cand.peak_power)
-            # 下界基线只计入该端口未来的稳态占用
+            # 零时长端口当刻完成启动：立即转稳态，后续候选按稳态占用
+            # 重新核对预算（峰值仅用于本端口上电前的瞬时核对）。
+            if cand.startup_duration <= EPS:
+                cand.status = "STEADY"
             settled_base = round6(settled_base + cand.steady_power)
             powered_any = True
 

@@ -99,7 +99,9 @@ class DrillService:
                 raise ServiceError(422, "推进时长必须为正数。")
             target = round6(self.scn.now + minutes)
             events = []
-            # 先按计划把到点（含当前时刻）的端口上电
+            # 当前时刻先结算到点端口，再按计划顺序上电，保证与调度器的
+            # “同一时刻先转稳态、再逐个加开”语义一致。
+            self._settle_finishes(events)
             self._apply_due_power_ons(events)
             # 逐事件推进：启动结束 / 计划上电，保证每次重排基于实际占用
             while True:
@@ -121,16 +123,18 @@ class DrillService:
                 self._apply_due_power_ons(events)
             self.scn.now = target
             self._settle_finishes(events)
-            self.event_log.append({"at": target, "event": "CLOCK_ADVANCE",
-                                   "detail": {"events": events}})
             # 时钟推进后同样尝试贪心补开（例如故障导致计划失效后的空档）
             self._replan_locked()
             self._apply_due_power_ons(events)
+            self.event_log.append({"at": target, "event": "CLOCK_ADVANCE",
+                                   "detail": {"events": events}})
             return self._snapshot_locked()
 
     def fault(self, port_id: str) -> dict:
         with self._lock:
             self._require_scenario()
+            # 先把已到点的启动窗口结算为稳态，避免对已完成的端口误报故障
+            self._settle_finishes([])
             p = self.scn.ports.get(port_id)
             if p is None:
                 raise ServiceError(404, f"端口 {port_id} 不存在。")
@@ -146,7 +150,7 @@ class DrillService:
             })
             p.powered_on_at = None
             p.finish_at = None
-            # 后续计划按实际占用重排
+            # 后续计划按实际占用重排；重排后按计划顺序加开
             self._replan_locked()
             self._apply_due_power_ons([])
             return self._snapshot_locked()
@@ -176,7 +180,12 @@ class DrillService:
             })
 
     def _apply_due_power_ons(self, events: list[dict]) -> None:
-        """把计划表中 power_on_at <= now 的 OFF 端口实际上电。"""
+        """把计划表中 power_on_at <= now 的 OFF 端口实际上电。
+
+        按 plan_entries 的原顺序执行（同一时刻的先后与调度器生成计划
+        的加开次序一致）。启动时长为 0 的端口上电后当刻转为 STEADY，
+        因此同一时刻后续端口按已腾出的稳态余量核对，不超预算。
+        """
         for e in self.plan_entries:
             p = self.scn.ports[e.port_id]
             if p.status == "OFF" and e.power_on_at <= self.scn.now + EPS:
@@ -190,6 +199,15 @@ class DrillService:
                     "detail": {"port_id": p.id, "peak_power": p.peak_power,
                                "startup_duration": p.startup_duration},
                 })
+                # 零时长端口：上电当刻完成启动，立转稳态
+                if e.finish_at <= e.power_on_at + EPS:
+                    p.status = "STEADY"
+                    events.append({"at": e.power_on_at, "event": "STEADY",
+                                   "port_id": p.id})
+                    self.event_log.append({
+                        "at": e.power_on_at, "event": "STEADY",
+                        "detail": {"port_id": p.id, "steady_power": p.steady_power},
+                    })
 
     def _settle_finishes(self, events: list[dict]) -> None:
         for p in self.scn.starting_ports():

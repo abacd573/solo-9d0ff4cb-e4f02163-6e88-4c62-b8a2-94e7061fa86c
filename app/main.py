@@ -48,10 +48,6 @@ class AdvanceIn(BaseModel):
     minutes: float = Field(..., gt=0, description="推进的模拟分钟数")
 
 
-@app.post("/ports/{port_id}/fault")
-def fault(port_id: str):
-    """让正在启动的端口报故障：断电退出本轮，其余端口照常运行并重排。"""
-    return service.fault(port_id)
 @app.get("/health")
 def health():
     return {"status": "ok"}

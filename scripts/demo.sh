@@ -33,7 +33,21 @@ say "4. 继续推进到 t=8，查看最终端口状态"
 curl -fsS -X POST "$BASE/clock/advance" -H 'Content-Type: application/json' \
   -d '{"minutes": 5}' | jq '{clock, current_draw, headroom, ports: [.ports[] | {id, role, status, powered_on_at, current_draw}]}'
 
-say "5. 无完整方案场景：预算 200W，稳态合计即超限，待恢复端口必须保持断电"
+say "5. 同刻上电修复验证：预算 100W，A 启动时长 0（峰值 80/稳态 20），B 峰值 80/稳态 80"
+curl -fsS -X POST "$BASE/scenario" -H 'Content-Type: application/json' -d '{
+  "budget": 100,
+  "ports": [
+    {"id": "A", "role": "RECOVER", "peak_power": 80, "startup_duration": 0, "steady_power": 20},
+    {"id": "B", "role": "RECOVER", "peak_power": 80, "startup_duration": 1, "steady_power": 80}
+  ]
+}' | jq '{
+  clock, budget, current_draw, headroom,
+  plan: [.plan.power_on_schedule[] | {port_id, power_on_at, finish_at}],
+  ports: [.ports[] | {id, status, current_draw}],
+  events: [.events[] | select(.event != "CONFIGURED") | {at, event, port_id: .detail.port_id}]
+}'
+
+say "6. 无完整方案场景：预算 200W，稳态合计即超限，待恢复端口必须保持断电"
 curl -fsS -X POST "$BASE/scenario" -H 'Content-Type: application/json' -d '{
   "budget": 200,
   "ports": [

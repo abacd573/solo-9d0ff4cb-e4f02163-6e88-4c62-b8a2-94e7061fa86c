@@ -154,6 +154,50 @@ class TestFeasibility(unittest.TestCase):
             ])
         self.assertEqual(cm.exception.status_code, 422)
 
+    def test_zero_duration_port_settles_same_instant(self):
+        # 预算 100：A 启动时长 0（峰值 80/稳态 20），B 峰值 80/稳态 80。
+        # 修复前：A 上电后仍按峰值计，B 也在 t=0 上电 -> 160W 超预算。
+        # 修复后：A 上电前按峰值 80W 核对，上电当刻转稳态 20W，
+        # 腾出的余量让 B 在同一时刻安全上电（20+80=100）。
+        scn = make_scenario(100, [], [
+            ("A", 80, 0, 20),
+            ("B", 80, 1, 80),
+        ])
+        plan = build_greedy_plan(scn)
+        self.assertTrue(plan.feasible)
+        self.assertEqual([(e.port_id, e.power_on_at) for e in plan.entries],
+                         [("A", 0), ("B", 0)])
+        self.assertEqual({e.port_id: e.finish_at for e in plan.entries},
+                         {"A": 0, "B": 1})
+        # 计划回放：A 上电后当刻按稳态 20W 计，B 峰值 80W 恰好不超预算
+        snap = Scenario(budget=100)
+        for e in plan.entries:
+            snap.ports[e.port_id] = Port(
+                id=e.port_id, role="RECOVER", steady_power=e.steady_power,
+                peak_power=e.peak_power, startup_duration=e.startup_duration)
+        replay = snap.snapshot()
+        replay.now = 0
+        a = replay.ports["A"]
+        a.status, a.powered_on_at, a.finish_at = "STARTING", 0, 0
+        replay.ports["A"].status = "STEADY"  # 零时长：上电当刻转稳态
+        self.assertLessEqual(replay.current_draw() + replay.ports["B"].peak_power,
+                             100 + 1e-9)
+
+    def test_zero_duration_peak_checked_before_power_on(self):
+        # 预算 100：X 启动中峰值 80/稳态 80；Z 启动时长 0、峰值 30/稳态 70。
+        # 上电前核对：80 + 30 = 110 > 100，Z 不得上电；无完整方案时保持断电。
+        scn = Scenario(budget=100)
+        scn.ports["X"] = Port("X", "RECOVER", steady_power=80, peak_power=80,
+                              startup_duration=5, status="STARTING",
+                              powered_on_at=0, finish_at=5)
+        scn.ports["Z"] = Port("Z", "RECOVER", steady_power=70, peak_power=30,
+                              startup_duration=0)
+        plan = build_greedy_plan(scn)
+        # 稳态合计 150 > 100，任何方案都不可能，Z 保持 OFF
+        self.assertFalse(plan.feasible)
+        self.assertEqual(scn.ports["Z"].status, "OFF")
+        self.assertEqual(plan.entries, [])
+
 
 class TestServiceLifecycle(unittest.TestCase):
     def setUp(self):
@@ -241,6 +285,75 @@ class TestServiceLifecycle(unittest.TestCase):
         ))
         self.assertEqual(snap["current_draw"], 90)  # 待恢复端口保持断电
 
+    def test_zero_duration_same_instant_budget_and_status(self):
+        # 题面复现场景：A 启动时长 0、峰值 80/稳态 20；B 峰值 80/稳态 80；
+        # 预算 100。修复前接口返回 160W。修复后 A 上电当刻转稳态，
+        # B 在同一时刻安全上电，接口返回时 A 显示 STEADY，占用恰为 100W。
+        snap = self.svc.configure(100, [
+            {"id": "A", "role": "RECOVER", "peak_power": 80,
+             "startup_duration": 0, "steady_power": 20},
+            {"id": "B", "role": "RECOVER", "peak_power": 80,
+             "startup_duration": 1, "steady_power": 80},
+        ])
+        self.assertLessEqual(snap["current_draw"], 100)
+        self.assertEqual(snap["current_draw"], 100)
+        status = {p["id"]: p["status"] for p in snap["ports"]}
+        self.assertEqual(status["A"], "STEADY")   # 已完成启动 -> 稳态
+        self.assertEqual(status["B"], "STARTING")
+        # 同刻实际执行次序与计划一致：A 先上电并转稳态，B 再上电
+        plan_order = [(e["power_on_at"], e["port_id"])
+                      for e in snap["plan"]["power_on_schedule"]]
+        actual = [(e["at"], e["detail"]["port_id"])
+                  for e in snap["events"] if e["event"] == "POWER_ON"]
+        self.assertEqual(actual, [t for t in plan_order if t[0] == 0])
+        # 事件日志按实际先后：A 的 STEADY 在 B 的 POWER_ON 之前
+        events = [(e["event"], e["detail"].get("port_id"), e["at"])
+                  for e in snap["events"]]
+        a_steady = events.index(("STEADY", "A", 0))
+        b_on = events.index(("POWER_ON", "B", 0))
+        self.assertLess(a_steady, b_on)
+
+    def test_zero_duration_frees_headroom_for_next_port_same_instant(self):
+        # 预算 100：X 峰值 80/稳态 80/启动 5；Y 峰值 80/稳态 20/启动 0。
+        # t=0 先开 Y（上电前 0+80<=100），当刻转稳态 20W，
+        # 腾出的余量让 X 也在 t=0 上电（20+80=100）。
+        snap = self.svc.configure(100, [
+            {"id": "X", "role": "RECOVER", "peak_power": 80,
+             "startup_duration": 5, "steady_power": 80},
+            {"id": "Y", "role": "RECOVER", "peak_power": 80,
+             "startup_duration": 0, "steady_power": 20},
+        ])
+        status = {p["id"]: p["status"] for p in snap["ports"]}
+        self.assertEqual(status["Y"], "STEADY")
+        self.assertEqual(status["X"], "STARTING")
+        self.assertEqual(snap["current_draw"], 100)
+        # 计划中同刻次序与事件日志一致
+        at0_plan = [e["port_id"] for e in snap["plan"]["power_on_schedule"]
+                    if e["power_on_at"] == 0]
+        at0_actual = [e["detail"]["port_id"] for e in snap["events"]
+                      if e["event"] == "POWER_ON" and e["at"] == 0]
+        self.assertEqual(at0_actual, at0_plan)
+
+    def test_fault_replan_preserves_execution_order(self):
+        # 故障重排后同刻上电次序与计划一致，且全程不超预算
+        self._demo()
+        self.svc.advance(1)
+        before = {(e["at"], e["detail"]["port_id"])
+                  for e in self.svc.snapshot()["events"] if e["event"] == "POWER_ON"}
+        snap = self.svc.fault("C1")  # t=1 故障，释放 90W 峰值
+        self.assertLessEqual(snap["current_draw"], 400)
+        status = {p["id"]: p["status"] for p in snap["ports"]}
+        self.assertEqual(status["C1"], "FAILED")
+        # 释放的余量让 C4 在 t=1 立即上电（同刻继续加开）
+        self.assertEqual(status["C4"], "STARTING")
+        # 本快照时刻新发生的上电事件，其先后必须与新计划在该时刻的次序一致
+        new_actual = [e["detail"]["port_id"] for e in snap["events"]
+                      if e["event"] == "POWER_ON"
+                      and (e["at"], e["detail"]["port_id"]) not in before]
+        at_now_plan = [e["port_id"] for e in snap["plan"]["power_on_schedule"]
+                       if e["power_on_at"] == snap["clock"]]
+        self.assertEqual(new_actual, at_now_plan)
+
     def test_budget_never_exceeded_under_random_mix(self):
         import random
         rng = random.Random(42)
@@ -267,9 +380,57 @@ class TestServiceLifecycle(unittest.TestCase):
                 for e in plan.entries:
                     p = sim.ports[e.port_id]
                     if p.status == "OFF" and e.power_on_at <= t:
+                        # 上电前按峰值核对
+                        self.assertLessEqual(
+                            sim.current_draw() + p.peak_power, budget + 1e-9)
                         p.status, p.powered_on_at, p.finish_at = (
                             "STARTING", e.power_on_at, e.finish_at)
+                        if p.startup_duration <= 1e-9:
+                            p.status = "STEADY"
                 self.assertLessEqual(sim.current_draw(), budget + 1e-9)
+
+    def test_budget_never_exceeded_with_zero_duration_ports(self):
+        # 修复回归：随机场景中混入启动时长为 0 的端口，验证
+        #   1) 每一步上电前按峰值核对预算；2) 上电当刻转稳态；
+        #   3) 全程任意时刻实际占用不超预算；4) 可行方案最终全部稳态。
+        import random
+        rng = random.Random(2024)
+        for _ in range(300):
+            budget = rng.uniform(50, 300)
+            online = [("O", rng.uniform(0, min(60, budget)))]
+            rec = []
+            for i in range(rng.randint(1, 6)):
+                steady = rng.uniform(0, 50)
+                peak = steady + rng.choice([0.0, rng.uniform(0, 80)])
+                rec.append((f"R{i}", peak, rng.choice([0, 0, 1, 2, 3]), steady))
+            scn = make_scenario(budget, online, rec)
+            plan = build_greedy_plan(scn)
+            sim = scn.snapshot()
+            if plan.feasible:
+                events = sorted({e.power_on_at for e in plan.entries}
+                                | {e.finish_at for e in plan.entries})
+                for t in events:
+                    sim.now = t
+                    for p in list(sim.ports.values()):
+                        if p.status == "STARTING" and p.finish_at <= t:
+                            p.status = "STEADY"
+                    for e in plan.entries:
+                        p = sim.ports[e.port_id]
+                        if p.status == "OFF" and e.power_on_at <= t:
+                            self.assertLessEqual(
+                                sim.current_draw() + p.peak_power, budget + 1e-9)
+                            p.status, p.powered_on_at, p.finish_at = (
+                                "STARTING", e.power_on_at, e.finish_at)
+                            if p.startup_duration <= 1e-9:
+                                p.status = "STEADY"
+                    self.assertLessEqual(sim.current_draw(), budget + 1e-9)
+                self.assertTrue(all(
+                    p.status in ("STEADY", "ONLINE") for p in sim.ports.values()))
+            else:
+                self.assertEqual(plan.entries, [])
+                self.assertTrue(all(
+                    p.status == "OFF"
+                    for p in sim.ports.values() if p.role == "RECOVER"))
 
 
 if __name__ == "__main__":

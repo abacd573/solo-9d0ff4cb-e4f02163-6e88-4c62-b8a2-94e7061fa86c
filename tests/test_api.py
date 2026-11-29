@@ -132,6 +132,55 @@ class TestApi(unittest.TestCase):
         self.assertEqual(
             client.post("/clock/advance", json={"minutes": 0}).status_code, 422)
 
+    def test_zero_duration_same_instant_power_on(self):
+        # 复现场景：A 启动时长 0，B 同刻上电；修复前接口返回 160W/预算 100W。
+        r = client.post("/scenario", json={
+            "budget": 100,
+            "ports": [
+                {"id": "A", "role": "RECOVER", "peak_power": 80,
+                 "startup_duration": 0, "steady_power": 20},
+                {"id": "B", "role": "RECOVER", "peak_power": 80,
+                 "startup_duration": 1, "steady_power": 80},
+            ],
+        })
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertLessEqual(body["current_draw"], 100)
+        self.assertEqual(body["current_draw"], 100)
+        status = {p["id"]: p["status"] for p in body["ports"]}
+        # 已完成启动的零时长端口返回时显示稳态
+        self.assertEqual(status["A"], "STEADY")
+        self.assertEqual(status["B"], "STARTING")
+        # 事件日志按实际先后：A 上电 -> A 转稳态 -> B 上电
+        seq = [(e["event"], e["detail"].get("port_id")) for e in body["events"]
+               if e["event"] in ("POWER_ON", "STEADY")]
+        self.assertEqual(seq, [("POWER_ON", "A"), ("STEADY", "A"),
+                               ("POWER_ON", "B")])
+        # 计划同刻次序与实际执行一致
+        plan0 = [e["port_id"] for e in body["plan"]["power_on_schedule"]
+                 if e["power_on_at"] == 0]
+        self.assertEqual(plan0, ["A", "B"])
+
+    def test_zero_duration_infeasible_keeps_ports_off(self):
+        # 上电前按峰值核对：A 峰值 80 占用下，B 峰值 70 合计 150 > 100，
+        # 且稳态合计 130 > 100，无完整方案 -> 全部保持断电。
+        r = client.post("/scenario", json={
+            "budget": 100,
+            "ports": [
+                {"id": "A", "role": "RECOVER", "peak_power": 80,
+                 "startup_duration": 0, "steady_power": 60},
+                {"id": "B", "role": "RECOVER", "peak_power": 70,
+                 "startup_duration": 0, "steady_power": 70},
+            ],
+        })
+        body = r.json()
+        self.assertFalse(body["plan"]["feasible"])
+        self.assertTrue(all(
+            p["status"] == "OFF"
+            for p in body["ports"] if p["role"] == "RECOVER"
+        ))
+        self.assertEqual(body["current_draw"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
